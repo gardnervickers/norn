@@ -37,7 +37,69 @@ mod unpark;
 
 use backend::Backend;
 
+/// The driver's calls into a ring on the park path: straight to the kernel,
+/// or through a backend. A park checks for a backend once and runs a copy of
+/// the park path monomorphized for one of these.
+trait RingCalls: Copy {
+    fn fill<'a>(
+        self,
+        shared: &'a Shared,
+        entries: &'a mut [mem::MaybeUninit<cqueue::Entry>],
+    ) -> (&'a mut [cqueue::Entry], bool);
+    fn enter(self, shared: &Shared, mode: ParkMode) -> io::Result<usize>;
+    fn on_sqe(self, sqe: &mut io_uring::squeue::Entry);
+}
+
+#[derive(Clone, Copy)]
+struct Kernel;
+
+#[derive(Clone, Copy)]
+struct Via<'a>(&'a dyn Backend);
+
+impl RingCalls for Kernel {
+    #[inline(always)]
+    fn fill<'a>(
+        self,
+        shared: &'a Shared,
+        entries: &'a mut [mem::MaybeUninit<cqueue::Entry>],
+    ) -> (&'a mut [cqueue::Entry], bool) {
+        let mut ring = shared.ring.borrow_mut();
+        let mut cq = ring.completion();
+        let has_more = cq.len() > entries.len();
+        (cq.fill(entries), has_more)
+    }
+
+    #[inline(always)]
+    fn enter(self, shared: &Shared, mode: ParkMode) -> io::Result<usize> {
+        Shared::enter_kernel(&mut shared.ring.borrow_mut(), mode)
+    }
+
+    #[inline(always)]
+    fn on_sqe(self, _sqe: &mut io_uring::squeue::Entry) {}
+}
+
+impl RingCalls for Via<'_> {
+    fn fill<'a>(
+        self,
+        shared: &'a Shared,
+        entries: &'a mut [mem::MaybeUninit<cqueue::Entry>],
+    ) -> (&'a mut [cqueue::Entry], bool) {
+        self.0.fill(&mut shared.ring.borrow_mut(), entries)
+    }
+
+    fn enter(self, shared: &Shared, mode: ParkMode) -> io::Result<usize> {
+        self.0.enter(&mut shared.ring.borrow_mut(), mode)
+    }
+
+    fn on_sqe(self, sqe: &mut io_uring::squeue::Entry) {
+        self.0.on_sqe(sqe)
+    }
+}
+
 const LOG: &str = "norn_uring::driver";
+
+/// Measurement switch for the backend prototype (see `Shared::backend`).
+const BACKEND_CHECKS: bool = true;
 
 /// Number of CQEs copied out of the ring at once while draining.
 const COMPLETION_DRAIN_BATCH: usize = 32;
@@ -881,7 +943,16 @@ impl Driver {
     /// Prepare the ring for parking.
     ///
     /// Returns true if the ring is ready for parking.
+    #[allow(dead_code)]
     fn prepare_park(&self) -> bool {
+        match self.shared.backend() {
+            None => self.prepare_park_with(Kernel),
+            Some(backend) => self.prepare_park_with(Via(backend)),
+        }
+    }
+
+    #[inline(always)]
+    fn prepare_park_with<K: RingCalls>(&self, k: K) -> bool {
         if self.shared.status() != Status::Running {
             return true;
         }
@@ -902,7 +973,7 @@ impl Driver {
             //         is only ever dropped once the reactor has shutdown. Additionally, we're leaning on the safety
             //         requirements from prepare_unparker to ensure another [io_uring::SubmissionQueue] does not exist.
 
-            if unsafe { self.shared.try_push_raw(&opcode) }.is_err() {
+            if unsafe { self.shared.try_push_raw_with(k, &opcode) }.is_err() {
                 // We were not able to arm the eventfd read, so we must not leave the
                 // reactor marked as parked.
                 self.unparker.clear_parked();
@@ -918,13 +989,14 @@ impl Driver {
     /// EBUSY, in which case the caller should retry.
     ///
     /// Returns the number of entries which were submitted.
-    fn submit(&self, mut mode: ParkMode) -> io::Result<usize> {
+    #[inline(always)]
+    fn submit_with<K: RingCalls>(&self, k: K, mut mode: ParkMode) -> io::Result<usize> {
         let waiting = matches!(mode, ParkMode::Timeout(_) | ParkMode::NextCompletion);
         if waiting && self.shared.has_sq_demand() {
             // Work waiting for SQ space needs capacity, not a completion. Blocking
             // for a CQE could strand it behind long-lived operations, so submit,
             // wait only for SQ capacity, and refill the SQ from the overflow queue.
-            let submitted = self.shared.submit(ParkMode::NoPark)?;
+            let submitted = self.shared.submit_with(k, ParkMode::NoPark)?;
             self.shared.wait_for_sq_capacity()?;
             self.shared.flush_overflow();
             return Ok(submitted);
@@ -935,16 +1007,16 @@ impl Driver {
             // there is no room to arm the unparker and the park would return
             // at once, turning the caller's wait into a spin. Wake the thread
             // and wait for a free slot first.
-            submitted += self.shared.submit(ParkMode::NoPark)?;
+            submitted += self.shared.submit_with(k, ParkMode::NoPark)?;
             self.shared.wait_for_sq_capacity()?;
         }
         // If we're going to park, then prepare the unparker.
-        if waiting && !self.prepare_park() {
+        if waiting && !self.prepare_park_with(k) {
             // Preparing the unparker failed, don't park!
             mode = ParkMode::NoPark;
         }
         trace!(target: LOG, "submit.mode {:?}", mode);
-        submitted += self.shared.submit(mode)?;
+        submitted += self.shared.submit_with(k, mode)?;
         log::trace!(target: LOG, "submit.submitted {}", submitted);
         Ok(submitted)
     }
@@ -959,6 +1031,14 @@ impl Driver {
     /// `N` is the number of entries to drain at a time. This is used to allocate
     /// storage for copying the entries out of the ring. This should be a small value.
     fn drain<const N: usize>(&self, max: usize) -> usize {
+        match self.shared.backend() {
+            None => self.drain_with::<N, _>(Kernel, max),
+            Some(backend) => self.drain_with::<N, _>(Via(backend), max),
+        }
+    }
+
+    #[inline(always)]
+    fn drain_with<const N: usize, K: RingCalls>(&self, k: K, max: usize) -> usize {
         assert!(N > 0, "completion drain batch must be nonzero");
         if max == 0 {
             return 0;
@@ -981,7 +1061,7 @@ impl Driver {
 
             let remaining = max - total_drained;
             let batch_len = remaining.min(N);
-            let (entries, has_more) = self.shared.drain_fill(&mut entries[..batch_len]);
+            let (entries, has_more) = k.fill(&self.shared, &mut entries[..batch_len]);
             let nr_drained = entries.len();
             let mut batch = CqeBatch::new(entries, &self.deferred_cqes);
             while let Some(cqe) = batch.next() {
@@ -1094,8 +1174,10 @@ impl Driver {
             .user_data(Self::DRAIN_TOKEN as u64)
     }
 
-    fn drain_normal(&self, remaining: &mut Option<usize>) -> usize {
-        let drained = self.drain::<COMPLETION_DRAIN_BATCH>(remaining.unwrap_or(usize::MAX));
+    #[inline(always)]
+    fn drain_normal_with<K: RingCalls>(&self, k: K, remaining: &mut Option<usize>) -> usize {
+        let drained =
+            self.drain_with::<COMPLETION_DRAIN_BATCH, K>(k, remaining.unwrap_or(usize::MAX));
         if let Some(remaining) = remaining {
             *remaining -= drained;
         }
@@ -1108,11 +1190,32 @@ impl Driver {
 
     fn park_with_completion_budget(
         &mut self,
+        mode: ParkMode,
+        remaining: Option<usize>,
+    ) -> Result<(), io::Error> {
+        if self.shared.backend().is_some() {
+            return self.park_via(mode, remaining);
+        }
+        self.park_with(Kernel, mode, remaining)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn park_via(&mut self, mode: ParkMode, remaining: Option<usize>) -> Result<(), io::Error> {
+        let shared = Rc::clone(&self.shared);
+        let backend = shared.backend.as_deref().expect("park_via without a backend");
+        self.park_with(Via(backend), mode, remaining)
+    }
+
+    #[inline(always)]
+    fn park_with<K: RingCalls>(
+        &mut self,
+        k: K,
         mut mode: ParkMode,
         mut remaining: Option<usize>,
     ) -> Result<(), io::Error> {
         self.shared.retry_buf_ring_releases();
-        let drained = self.drain_normal(&mut remaining);
+        let drained = self.drain_normal_with(k, &mut remaining);
         if drained > 0 {
             trace!(target: LOG, "park.drained {}", drained);
             mode = ParkMode::NoPark;
@@ -1122,11 +1225,11 @@ impl Driver {
         self.shared.flush_overflow();
 
         loop {
-            match self.submit(mode) {
+            match self.submit_with(k, mode) {
                 Ok(_) => return Ok(()),
                 Err(err) if Shared::is_transient_submit_error(&err) => {
                     trace!(target: LOG, "park.transient {err}");
-                    let drained = self.drain_normal(&mut remaining);
+                    let drained = self.drain_normal_with(k, &mut remaining);
                     trace!(target: LOG, "park.drained {}", drained);
                     let ebusy = err.raw_os_error() == Some(libc::EBUSY);
                     if (remaining.is_some() || !ebusy) && (drained == 0 || remaining == Some(0)) {
@@ -1330,6 +1433,7 @@ impl Driver {
 }
 
 impl Shared {
+    #[inline(always)]
     fn retry_buf_ring_releases(&self) {
         if let Err(err) = self.registered_buf_rings.retry_deferred(&self.ring) {
             warn!(target: LOG, "buf_ring.release_retry_failed {err:?}");
@@ -1425,7 +1529,7 @@ impl Shared {
     /// Push `entry` into the SQ, or queue it behind the entries waiting for room.
     #[inline]
     fn push_or_queue(&self, entry: ConfiguredEntry) {
-        if let Some(backend) = self.backend.as_deref() {
+        if let Some(backend) = self.backend() {
             return self.push_or_queue_via(backend, entry);
         }
         if self.overflow.borrow().is_empty() {
@@ -1473,7 +1577,7 @@ impl Shared {
 
     /// Push a linked batch into the SQ whole, or queue it whole.
     fn push_or_queue_batch(&self, mut entries: SmallVec<[ConfiguredEntry; 4]>) {
-        if let Some(backend) = self.backend.as_deref() {
+        if let Some(backend) = self.backend() {
             return self.push_or_queue_batch_via(backend, entries);
         }
         if self.overflow.borrow().is_empty() && self.try_push_batch(&mut entries) {
@@ -1545,7 +1649,7 @@ impl Shared {
                 return;
             }
             let mut cancelled = SmallVec::<[ConfiguredEntry; 4]>::new();
-            let backend = self.backend.as_deref();
+            let backend = self.backend();
             {
                 let mut overflow = self.overflow.borrow_mut();
                 let mut ring = self.ring.borrow_mut();
@@ -1614,7 +1718,7 @@ impl Shared {
         } else {
             #[allow(unused_mut)]
             let mut entry = entry.into_entry_with_flags(Flags::empty());
-            if let Some(backend) = self.backend.as_deref() {
+            if let Some(backend) = self.backend() {
                 backend.on_sqe(&mut entry);
             }
             unsafe { sq.push(&entry) }.unwrap();
@@ -1664,12 +1768,23 @@ impl Shared {
     /// pushed uncounted. If the submission queue is full, this will return an
     /// error.
     unsafe fn try_push_raw(&self, entry: &io_uring::squeue::Entry) -> Result<(), PushError> {
-        if let Some(backend) = self.backend.as_deref() {
-            return self.try_push_raw_via(backend, entry);
+        match self.backend() {
+            None => self.try_push_raw_with(Kernel, entry),
+            Some(backend) => self.try_push_raw_via(backend, entry),
         }
+    }
+
+    #[inline(always)]
+    unsafe fn try_push_raw_with<K: RingCalls>(
+        &self,
+        k: K,
+        entry: &io_uring::squeue::Entry,
+    ) -> Result<(), PushError> {
         let mut ring = self.ring.borrow_mut();
         let mut sq = ring.submission();
-        sq.push(entry)?;
+        let mut entry = entry.clone();
+        k.on_sqe(&mut entry);
+        sq.push(&entry)?;
         self.in_flight.set(self.in_flight.get() + 1);
         Ok(())
     }
@@ -1688,6 +1803,17 @@ impl Shared {
         sq.push(&entry)?;
         self.in_flight.set(self.in_flight.get() + 1);
         Ok(())
+    }
+
+    /// The backend, if this driver was built with one. `BACKEND_CHECKS`
+    /// exists only to measure the checks' cost against an identical build.
+    #[inline(always)]
+    fn backend(&self) -> Option<&dyn Backend> {
+        if BACKEND_CHECKS {
+            self.backend.as_deref()
+        } else {
+            None
+        }
     }
 
     fn in_flight(&self) -> usize {
@@ -1731,7 +1857,8 @@ impl Shared {
         f(&sq)
     }
 
-    fn submit_once(&self, mode: ParkMode) -> io::Result<usize> {
+    #[inline(always)]
+    fn submit_once_with<K: RingCalls>(&self, k: K, mode: ParkMode) -> io::Result<usize> {
         #[cfg(test)]
         if let Some(errno) = self.shutdown_test.submit_failures.borrow_mut().pop_front() {
             return Err(io::Error::from_raw_os_error(errno));
@@ -1770,16 +1897,7 @@ impl Shared {
             return Ok(submitted);
         }
 
-        if let Some(backend) = self.backend.as_deref() {
-            return self.submit_once_via(backend, mode);
-        }
-        Self::enter_kernel(&mut self.ring.borrow_mut(), mode)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn submit_once_via(&self, backend: &dyn Backend, mode: ParkMode) -> io::Result<usize> {
-        backend.enter(&mut self.ring.borrow_mut(), mode)
+        k.enter(self, mode)
     }
 
     /// The `io_uring_enter` call one park makes on the kernel ring.
@@ -1822,9 +1940,17 @@ impl Shared {
     ///
     /// Returns the number of entries which were submitted.
     fn submit(&self, mode: ParkMode) -> io::Result<usize> {
+        match self.backend() {
+            None => self.submit_with(Kernel, mode),
+            Some(backend) => self.submit_with(Via(backend), mode),
+        }
+    }
+
+    #[inline(always)]
+    fn submit_with<K: RingCalls>(&self, k: K, mode: ParkMode) -> io::Result<usize> {
         let mut ebusy_retries = 0usize;
         loop {
-            match self.submit_once(mode) {
+            match self.submit_once_with(k, mode) {
                 Ok(submitted) => return Ok(submitted),
                 Err(err)
                     if matches!(mode, ParkMode::Timeout(_))
@@ -2188,7 +2314,7 @@ impl Shared {
         }
 
         let ring = self.ring.borrow();
-        match self.backend.as_deref() {
+        match self.backend() {
             Some(backend) => backend.sync_cancel(&ring),
             None => Self::sync_cancel_kernel(&ring),
         }
@@ -2264,27 +2390,15 @@ impl Shared {
     ///
     /// Returns the filled buffer, and a flag indicating if there are more entries after
     /// this buffer.
+    #[allow(dead_code)]
     fn drain_fill<'a>(
         &'a self,
         entries: &'a mut [mem::MaybeUninit<cqueue::Entry>],
     ) -> (&'a mut [cqueue::Entry], bool) {
-        if let Some(backend) = self.backend.as_deref() {
-            return self.drain_fill_via(backend, entries);
-        }
         let mut ring = self.ring.borrow_mut();
         let mut cq = ring.completion();
         let has_more = cq.len() > entries.len();
         (cq.fill(entries), has_more)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn drain_fill_via<'a>(
-        &'a self,
-        backend: &dyn Backend,
-        entries: &'a mut [mem::MaybeUninit<cqueue::Entry>],
-    ) -> (&'a mut [cqueue::Entry], bool) {
-        backend.fill(&mut self.ring.borrow_mut(), entries)
     }
 }
 

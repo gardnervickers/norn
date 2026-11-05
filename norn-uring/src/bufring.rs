@@ -651,6 +651,7 @@ impl Registry {
         self.release_or_defer(ring)
     }
 
+    #[inline(always)]
     pub(crate) fn retry_deferred(&self, ring: &RefCell<IoUring>) -> Result<(), ReleaseError> {
         if !self.retry_on_park.replace(false) {
             return Ok(());

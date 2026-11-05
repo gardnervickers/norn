@@ -31,6 +31,7 @@ pub(crate) trait Backend {
 }
 
 /// A backend that changes nothing: every call goes to the kernel ring.
+#[allow(dead_code)]
 pub(crate) struct Passthrough;
 
 impl Backend for Passthrough {
