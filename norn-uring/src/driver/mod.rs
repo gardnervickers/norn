@@ -31,8 +31,11 @@ use crate::util::notify::Notify;
 #[cfg(test)]
 use crate::registered_buffers::State as FixedBufState;
 
+mod backend;
 mod context;
 mod unpark;
+
+use backend::Backend;
 
 const LOG: &str = "norn_uring::driver";
 
@@ -201,6 +204,10 @@ struct Shared {
     /// Whether that fallback barrier is in the SQ or the kernel, or has
     /// completed. Cleared only when it fails.
     drain_barrier_pushed: Cell<bool>,
+    /// A backend between the driver and the kernel ring, chosen when the
+    /// driver is built (fault injection or simulation). `None` in production:
+    /// each kernel call site checks it once and diverts out of line.
+    backend: Option<Box<dyn Backend>>,
     #[cfg(test)]
     shutdown_test: ShutdownTest,
     // These fields must be declared after `ring`: fields are dropped in declaration
@@ -779,9 +786,29 @@ impl Driver {
     /// unpark), and `Unsupported` if the kernel lacks `IORING_FEAT_EXT_ARG`
     /// (Linux 5.11), which every waiting park uses.
     pub fn new_with_options(
+        builder: io_uring::Builder,
+        size: u32,
+        options: DriverOptions,
+    ) -> io::Result<Self> {
+        Self::build(builder, size, options, None)
+    }
+
+    /// Create a driver whose kernel calls go through `backend`.
+    #[allow(dead_code)]
+    pub(crate) fn new_with_backend(
+        builder: io_uring::Builder,
+        size: u32,
+        options: DriverOptions,
+        backend: Box<dyn Backend>,
+    ) -> io::Result<Self> {
+        Self::build(builder, size, options, Some(backend))
+    }
+
+    fn build(
         mut builder: io_uring::Builder,
         size: u32,
         options: DriverOptions,
+        backend: Option<Box<dyn Backend>>,
     ) -> io::Result<Self> {
         builder.dontfork();
         // Request `IORING_SQ_TASKRUN` so a park can see deferred task work
@@ -808,6 +835,7 @@ impl Driver {
                 in_flight: Cell::new(0),
                 accounting_broken: Cell::new(false),
                 drain_barrier_pushed: Cell::new(false),
+                backend,
                 #[cfg(test)]
                 shutdown_test: ShutdownTest::default(),
                 registered_buf_rings: RegisteredBufRings::new(),
@@ -1397,6 +1425,9 @@ impl Shared {
     /// Push `entry` into the SQ, or queue it behind the entries waiting for room.
     #[inline]
     fn push_or_queue(&self, entry: ConfiguredEntry) {
+        if let Some(backend) = self.backend.as_deref() {
+            return self.push_or_queue_via(backend, entry);
+        }
         if self.overflow.borrow().is_empty() {
             let mut ring = self.ring.borrow_mut();
             let mut sq = ring.submission();
@@ -1404,6 +1435,24 @@ impl Shared {
                 let entry = entry.into_entry_with_flags(Flags::empty());
                 // Safety: the entry carries its operation's kernel reference,
                 // which keeps what it points to alive until its terminal CQE.
+                unsafe { sq.push(&entry) }.unwrap();
+                self.in_flight.set(self.in_flight.get() + 1);
+                return;
+            }
+        }
+        self.queue(entry);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_or_queue_via(&self, backend: &dyn Backend, entry: ConfiguredEntry) {
+        if self.overflow.borrow().is_empty() {
+            let mut ring = self.ring.borrow_mut();
+            let mut sq = ring.submission();
+            if !sq.is_full() {
+                let mut entry = entry.into_entry_with_flags(Flags::empty());
+                backend.on_sqe(&mut entry);
+                // Safety: as for `push_or_queue`.
                 unsafe { sq.push(&entry) }.unwrap();
                 self.in_flight.set(self.in_flight.get() + 1);
                 return;
@@ -1424,8 +1473,49 @@ impl Shared {
 
     /// Push a linked batch into the SQ whole, or queue it whole.
     fn push_or_queue_batch(&self, mut entries: SmallVec<[ConfiguredEntry; 4]>) {
+        if let Some(backend) = self.backend.as_deref() {
+            return self.push_or_queue_batch_via(backend, entries);
+        }
         if self.overflow.borrow().is_empty() && self.try_push_batch(&mut entries) {
             return;
+        }
+        let len = entries.len();
+        let mut overflow = self.overflow.borrow_mut();
+        for (idx, entry) in entries.into_iter().enumerate() {
+            entry.mark_queued();
+            overflow.push_back(Queued {
+                entry,
+                linked: idx + 1 < len,
+            });
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_or_queue_batch_via(
+        &self,
+        backend: &dyn Backend,
+        mut entries: SmallVec<[ConfiguredEntry; 4]>,
+    ) {
+        if self.overflow.borrow().is_empty() {
+            let mut ring = self.ring.borrow_mut();
+            let mut sq = ring.submission();
+            if sq.capacity() - sq.len() >= entries.len() {
+                let len = entries.len();
+                for (idx, entry) in std::mem::take(&mut entries).into_iter().enumerate() {
+                    let flags = if idx + 1 == len {
+                        Flags::empty()
+                    } else {
+                        entry.link_flags()
+                    };
+                    let mut entry = entry.into_entry_with_flags(flags);
+                    backend.on_sqe(&mut entry);
+                    // Safety: as for `push_or_queue`.
+                    unsafe { sq.push(&entry) }.unwrap();
+                }
+                self.in_flight.set(self.in_flight.get() + len);
+                return;
+            }
         }
         let len = entries.len();
         let mut overflow = self.overflow.borrow_mut();
@@ -1455,6 +1545,7 @@ impl Shared {
                 return;
             }
             let mut cancelled = SmallVec::<[ConfiguredEntry; 4]>::new();
+            let backend = self.backend.as_deref();
             {
                 let mut overflow = self.overflow.borrow_mut();
                 let mut ring = self.ring.borrow_mut();
@@ -1478,7 +1569,10 @@ impl Shared {
                         } else {
                             Flags::empty()
                         };
-                        let entry = queued.entry.into_entry_with_flags(flags);
+                        let mut entry = queued.entry.into_entry_with_flags(flags);
+                        if let Some(backend) = backend {
+                            backend.on_sqe(&mut entry);
+                        }
                         // Safety: as for `push_or_queue`.
                         unsafe { sq.push(&entry) }.unwrap();
                     }
@@ -1518,7 +1612,11 @@ impl Shared {
         if sq.is_full() {
             Err(entry)
         } else {
-            let entry = entry.into_entry_with_flags(Flags::empty());
+            #[allow(unused_mut)]
+            let mut entry = entry.into_entry_with_flags(Flags::empty());
+            if let Some(backend) = self.backend.as_deref() {
+                backend.on_sqe(&mut entry);
+            }
             unsafe { sq.push(&entry) }.unwrap();
             self.in_flight.set(self.in_flight.get() + 1);
             Ok(())
@@ -1566,9 +1664,28 @@ impl Shared {
     /// pushed uncounted. If the submission queue is full, this will return an
     /// error.
     unsafe fn try_push_raw(&self, entry: &io_uring::squeue::Entry) -> Result<(), PushError> {
+        if let Some(backend) = self.backend.as_deref() {
+            return self.try_push_raw_via(backend, entry);
+        }
         let mut ring = self.ring.borrow_mut();
         let mut sq = ring.submission();
         sq.push(entry)?;
+        self.in_flight.set(self.in_flight.get() + 1);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn try_push_raw_via(
+        &self,
+        backend: &dyn Backend,
+        entry: &io_uring::squeue::Entry,
+    ) -> Result<(), PushError> {
+        let mut entry = entry.clone();
+        backend.on_sqe(&mut entry);
+        let mut ring = self.ring.borrow_mut();
+        let mut sq = ring.submission();
+        sq.push(&entry)?;
         self.in_flight.set(self.in_flight.get() + 1);
         Ok(())
     }
@@ -1653,7 +1770,21 @@ impl Shared {
             return Ok(submitted);
         }
 
-        let mut ring = self.ring.borrow_mut();
+        if let Some(backend) = self.backend.as_deref() {
+            return self.submit_once_via(backend, mode);
+        }
+        Self::enter_kernel(&mut self.ring.borrow_mut(), mode)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn submit_once_via(&self, backend: &dyn Backend, mode: ParkMode) -> io::Result<usize> {
+        backend.enter(&mut self.ring.borrow_mut(), mode)
+    }
+
+    /// The `io_uring_enter` call one park makes on the kernel ring.
+    #[inline(always)]
+    pub(super) fn enter_kernel(ring: &mut IoUring, mode: ParkMode) -> io::Result<usize> {
         Ok(match mode {
             ParkMode::Timeout(duration) => {
                 let ts = crate::util::timespec(duration);
@@ -2057,6 +2188,14 @@ impl Shared {
         }
 
         let ring = self.ring.borrow();
+        match self.backend.as_deref() {
+            Some(backend) => backend.sync_cancel(&ring),
+            None => Self::sync_cancel_kernel(&ring),
+        }
+    }
+
+    /// Synchronously cancel every request on the kernel ring.
+    pub(super) fn sync_cancel_kernel(ring: &IoUring) -> io::Result<()> {
         let criteria = CancelBuilder::any();
         let timeout = Timespec::from(SHUTDOWN_CANCEL_TIMEOUT);
         match ring
@@ -2129,10 +2268,23 @@ impl Shared {
         &'a self,
         entries: &'a mut [mem::MaybeUninit<cqueue::Entry>],
     ) -> (&'a mut [cqueue::Entry], bool) {
+        if let Some(backend) = self.backend.as_deref() {
+            return self.drain_fill_via(backend, entries);
+        }
         let mut ring = self.ring.borrow_mut();
         let mut cq = ring.completion();
         let has_more = cq.len() > entries.len();
         (cq.fill(entries), has_more)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_fill_via<'a>(
+        &'a self,
+        backend: &dyn Backend,
+        entries: &'a mut [mem::MaybeUninit<cqueue::Entry>],
+    ) -> (&'a mut [cqueue::Entry], bool) {
+        backend.fill(&mut self.ring.borrow_mut(), entries)
     }
 }
 
@@ -2709,6 +2861,28 @@ mod tests {
         );
         assert_eq!(driver.shared.in_flight(), 0);
         assert_eq!(driver.shared.shutdown_test.drain_attempts.get(), 0);
+    }
+
+    #[test]
+    fn passthrough_backend_runs_operations_and_shuts_down_clean() {
+        let driver = Driver::new_with_backend(
+            io_uring::IoUring::builder(),
+            4,
+            DriverOptions::default(),
+            Box::new(backend::Passthrough),
+        )
+        .unwrap();
+        let mut executor = norn_executor::LocalExecutor::new(driver);
+        executor.block_on(async {
+            for _ in 0..64 {
+                crate::noop().await.unwrap();
+            }
+            // More operations than SQ entries go through the overflow queue.
+            let ops: Vec<_> = (0..64).map(|_| Box::pin(crate::noop())).collect();
+            for result in futures_util::future::join_all(ops).await {
+                result.unwrap();
+            }
+        });
     }
 
     #[test]
