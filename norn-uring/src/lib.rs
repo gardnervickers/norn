@@ -35,6 +35,7 @@
 //! - [`block`]: typed commands for Linux block devices.
 //! - [`bufring`]: registered `io_uring` buffer-ring support.
 //! - [`fixedbuf`]: caller-owned buffers registered for fixed I/O.
+//! - [`fixedfile`]: a managed table of registered file descriptors.
 //! - [`fs`]: asynchronous filesystem operations.
 //! - [`net`]: asynchronous TCP and UDP networking.
 //! - [`uring_cmd`]: the low-level device-command extension contract.
@@ -83,6 +84,8 @@ pub mod buf;
 pub mod bufring;
 /// Owned caller-provided buffers registered for fixed I/O.
 pub mod fixedbuf;
+/// A managed table of registered (fixed) file descriptors.
+pub mod fixedfile;
 /// Asynchronous filesystem operations.
 pub mod fs;
 /// Asynchronous TCP and UDP networking.
