@@ -24,7 +24,7 @@ use crate::registered_buffers::Registry as RegisteredBuffers;
 pub(crate) use crate::registered_buffers::{
     Generation as FixedBufGeneration, Release as FixedBufRelease,
     ReleaseError as FixedBufReleaseError, ReserveError as ReserveFixedBufError,
-    Retention as FixedBufRetention,
+    Retention as FixedBufRetention, UpdateError as FixedBufUpdateError,
 };
 use crate::util::notify::Notify;
 pub(crate) use futures::{PushBatchFuture, PushFuture};
@@ -435,6 +435,34 @@ impl FixedBufDriver {
             .unregister(&shared.ring, generation)
     }
 
+    pub(crate) fn is_running(&self) -> bool {
+        self.shared
+            .upgrade()
+            .is_some_and(|shared| shared.status() == Status::Running)
+    }
+
+    /// Replace one slot of this generation's fixed-buffer table.
+    ///
+    /// # Safety
+    ///
+    /// See [`RegisteredBuffers::update`].
+    pub(crate) unsafe fn update_slot(
+        &self,
+        generation: FixedBufGeneration,
+        index: u32,
+        iovec: &libc::iovec,
+    ) -> Result<(), FixedBufUpdateError> {
+        let Some(shared) = self.shared.upgrade() else {
+            return Err(FixedBufUpdateError::RingGone);
+        };
+        // Safety: forwarded to the caller.
+        unsafe {
+            shared
+                .registered_buffers
+                .update(&shared.ring, generation, index, iovec)
+        }
+    }
+
     pub(crate) fn retain(
         &self,
         generation: FixedBufGeneration,
@@ -556,6 +584,30 @@ impl Handle {
         })
     }
 
+    /// Run a synchronous ring-wide registration call.
+    ///
+    /// Fails with [`io::ErrorKind::WouldBlock`] instead of panicking when the
+    /// ring is already mutably borrowed by the driver.
+    pub(crate) fn try_with_submitter<U>(
+        &self,
+        f: impl FnOnce(&Submitter<'_>) -> io::Result<U>,
+    ) -> io::Result<U> {
+        self.try_with_ring(|ring| f(&ring.submitter()))
+    }
+
+    pub(crate) fn try_with_ring<U>(
+        &self,
+        f: impl FnOnce(&IoUring) -> io::Result<U>,
+    ) -> io::Result<U> {
+        let ring = self.shared.ring.try_borrow().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "io_uring is already borrowed by the driver",
+            )
+        })?;
+        f(&ring)
+    }
+
     pub(crate) fn fixed_buf_driver(&self) -> FixedBufDriver {
         FixedBufDriver {
             shared: Rc::downgrade(&self.shared),
@@ -565,6 +617,11 @@ impl Handle {
     #[cfg(test)]
     pub(crate) fn test_forget_fixed_buffers(&self) {
         self.shared.registered_buffers.test_forget();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_fail_next_fixed_buffer_update(&self, errno: i32) {
+        self.shared.registered_buffers.test_fail_next_update(errno);
     }
 
     #[cfg(test)]
