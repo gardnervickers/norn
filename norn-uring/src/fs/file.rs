@@ -46,6 +46,11 @@ impl std::fmt::Debug for PipeWriter {
 
 /// Create a nonblocking pipe.
 ///
+/// Both ends are created synchronously with `pipe2(2)` using `O_CLOEXEC` and
+/// `O_NONBLOCK`. `IORING_OP_PIPE` is intentionally not used: until Norn
+/// supports direct descriptors, it would provide no capability beyond this call
+/// while requiring Linux 6.16.
+///
 /// # Errors
 ///
 /// Returns an error if the operating system cannot create the pipe.

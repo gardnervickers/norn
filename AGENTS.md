@@ -168,7 +168,8 @@ The project is intentionally not general-purpose today; APIs are still in flux i
   - noop submission pressure,
   - file open/read/write,
   - tcp accept/echo,
-  - udp send/recv, bufring usage, exhaustion, close behavior.
+  - udp send/recv, bufring usage, exhaustion, close behavior,
+  - child-process waits, madvise, epoll control/wait (see `norn-uring/SYSTEM_OPS.md`).
 
 ## Coding and Documentation Standards
 
