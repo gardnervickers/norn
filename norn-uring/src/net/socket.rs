@@ -10,150 +10,22 @@ use std::io;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::net::SocketAddr;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
-use std::pin::Pin;
-use std::task::{ready, Context, Poll as TaskPoll};
 
 use crate::buf::{set_init_checked, StableBuf, StableBufMut};
-use crate::bufring::{BufRingBuf, BufRingBufBundle, RecvBufRing};
+use crate::bufring::stream::{RingReceive, RingRecvCompletion, RingRecvStream};
+use crate::bufring::{
+    BufRingBuf, BufRingBufBundle, RecvBufRing, SendBufRing, SendBundleError, SendBundleProgress,
+    SendBundleResult, SendClaim,
+};
 use crate::fd::{NornFd, UringFd};
 use crate::operation::{CQEResult, Multishot, Op, Operation, Singleshot};
-
-pub(crate) struct RingRecvCompletion<T> {
-    result: io::Result<T>,
-    terminal: bool,
-}
-
-pub(crate) trait RingReceive:
-    'static + Multishot<Item = RingRecvCompletion<Self::Buffer>>
-{
-    type Buffer;
-    fn receive(socket: &Socket, ring: &RecvBufRing, flags: i32) -> Op<Self>
-    where
-        Self: Sized;
-}
-
-type BufferReturnWait = Pin<Box<dyn std::future::Future<Output = io::Result<bool>>>>;
-
-pin_project_lite::pin_project! {
-    pub(crate) struct RingRecvStream<T: RingReceive> {
-        socket: Option<Socket>,
-        ring: Option<RecvBufRing>,
-        flags: i32,
-        // Snapshot immediately before configuring each receive. Keeping this
-        // on the stream avoids enlarging every queued receive completion.
-        return_epoch: u64,
-        #[pin]
-        current: Option<Op<T>>,
-        waiting: Option<BufferReturnWait>,
-        done: bool,
-    }
-}
 
 pub(crate) type RecvRingStream = RingRecvStream<RecvRingMulti>;
 pub(crate) type RecvRingBundleStream = RingRecvStream<RecvRingBundleMulti>;
 pub(crate) type RecvFromRingStream = RingRecvStream<RecvFromRingMulti>;
 
-impl<T: RingReceive> RingRecvStream<T> {
-    fn new(socket: &Socket, ring: &RecvBufRing, flags: i32) -> Self {
-        let return_epoch = ring.return_epoch();
-        let current = Some(T::receive(socket, ring, flags));
-        Self {
-            socket: Some(socket.clone()),
-            ring: Some(ring.clone()),
-            flags,
-            return_epoch,
-            current,
-            waiting: None,
-            done: false,
-        }
-    }
-}
-
-impl<T: RingReceive> futures_core::Stream for RingRecvStream<T> {
-    type Item = io::Result<T::Buffer>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> TaskPoll<Option<Self::Item>> {
-        let mut this = self.as_mut().project();
-        if *this.done {
-            return TaskPoll::Ready(None);
-        }
-        loop {
-            if let Some(waiting) = this.waiting.as_mut() {
-                let result = ready!(waiting.as_mut().poll(cx));
-                this.waiting.take();
-                match result {
-                    Ok(true) => {}
-                    result => {
-                        *this.done = true;
-                        this.socket.take();
-                        this.ring.take();
-                        return TaskPoll::Ready(result.err().map(Err));
-                    }
-                }
-            }
-            if this.current.is_none() {
-                let ring = this.ring.as_ref().expect("receive buffer ring missing");
-                if !ring.driver_running() {
-                    *this.done = true;
-                    this.socket.take();
-                    this.ring.take();
-                    return TaskPoll::Ready(None);
-                }
-                let socket = this.socket.as_ref().expect("receive socket missing");
-                *this.return_epoch = ring.return_epoch();
-                this.current
-                    .set(Some(T::receive(socket, ring, *this.flags)));
-            }
-            let current = this
-                .current
-                .as_mut()
-                .as_pin_mut()
-                .expect("receive operation missing");
-            match ready!(current.poll_next(cx)) {
-                Some(completion) => {
-                    if completion.terminal {
-                        // The Op has delivered all preceding owned completions
-                        // and consumed its terminal CQE. Only now may it be
-                        // replaced; cancellation alone would not suffice.
-                        this.current.set(None);
-                    }
-                    match completion.result {
-                        Ok(buffer) => return TaskPoll::Ready(Some(Ok(buffer))),
-                        Err(error)
-                            if completion.terminal
-                                && error.raw_os_error() == Some(libc::ENOBUFS) =>
-                        {
-                            let ring = this
-                                .ring
-                                .as_ref()
-                                .expect("receive buffer ring missing")
-                                .clone();
-                            *this.waiting =
-                                Some(Box::pin(ring.wait_for_return(*this.return_epoch)));
-                        }
-                        Err(error) => {
-                            if completion.terminal {
-                                *this.done = true;
-                                this.socket.take();
-                                this.ring.take();
-                            }
-                            return TaskPoll::Ready(Some(Err(error)));
-                        }
-                    }
-                }
-                None => {
-                    *this.done = true;
-                    this.current.set(None);
-                    this.socket.take();
-                    this.ring.take();
-                    return TaskPoll::Ready(None);
-                }
-            }
-        }
-    }
-}
-
 impl RingReceive for RecvRingMulti {
+    type Source = Socket;
     type Buffer = BufRingBuf;
     fn receive(socket: &Socket, ring: &RecvBufRing, _flags: i32) -> Op<Self> {
         socket.recv_ring_multi(ring)
@@ -161,6 +33,7 @@ impl RingReceive for RecvRingMulti {
 }
 
 impl RingReceive for RecvRingBundleMulti {
+    type Source = Socket;
     type Buffer = BufRingBufBundle;
     fn receive(socket: &Socket, ring: &RecvBufRing, flags: i32) -> Op<Self> {
         socket.recv_ring_bundle_multi_with_flags(ring, flags)
@@ -168,6 +41,7 @@ impl RingReceive for RecvRingBundleMulti {
 }
 
 impl RingReceive for RecvFromRingMulti {
+    type Source = Socket;
     type Buffer = (RecvMsgRingBuf, SocketAddr);
     fn receive(socket: &Socket, ring: &RecvBufRing, _flags: i32) -> Op<Self> {
         socket.recv_from_ring_multi(ring)
@@ -384,11 +258,11 @@ impl Socket {
     }
 
     pub(crate) fn recv_from_ring_stream(&self, ring: &RecvBufRing) -> RecvFromRingStream {
-        RecvFromRingStream::new(self, ring, 0)
+        RecvFromRingStream::new(self.clone(), ring, 0)
     }
 
     pub(crate) fn recv_ring_stream(&self, ring: &RecvBufRing) -> RecvRingStream {
-        RecvRingStream::new(self, ring, 0)
+        RecvRingStream::new(self.clone(), ring, 0)
     }
 
     pub(crate) fn recv_ring_bundle_stream(
@@ -396,7 +270,7 @@ impl Socket {
         ring: &RecvBufRing,
         flags: i32,
     ) -> RecvRingBundleStream {
-        RecvRingBundleStream::new(self, ring, flags)
+        RecvRingBundleStream::new(self.clone(), ring, flags)
     }
 
     pub(crate) fn recv_ring_multi(&self, ring: &RecvBufRing) -> Op<RecvRingMulti> {
@@ -499,6 +373,16 @@ impl Socket {
         B: StableBufMut + 'static,
     {
         let op = Recv::new(self.fd.lease(), buf, flags);
+        self.fd.submit(op)
+    }
+
+    #[track_caller]
+    pub(crate) fn send_bundle(&self, ring: &SendBufRing) -> Op<SendBundle> {
+        assert!(
+            ring.same_driver(self.fd.handle()),
+            "send buffer ring and socket must target the same driver"
+        );
+        let op = SendBundle::new(self.fd.lease(), ring.clone());
         self.fd.submit(op)
     }
 
@@ -1184,13 +1068,7 @@ unsafe impl Operation for RecvRingMulti {
 
     unsafe fn reap(&mut self, result: CQEResult) -> Self::Completion {
         let (result, flags) = result.into_parts();
-        let result = result.and_then(|n| {
-            if n == 0 && io_uring::cqueue::buffer_select(flags).is_none() {
-                Ok(BufRingBuf::empty(self.ring.clone()))
-            } else {
-                self.ring.get_buf(n, flags)
-            }
-        });
+        let result = result.and_then(|n| self.ring.get_buf_or_empty(n, flags));
         RingRecvCompletion {
             result,
             terminal: !io_uring::cqueue::more(flags),
@@ -1726,6 +1604,84 @@ where
     }
 }
 
+pub(crate) struct SendBundleCompletion {
+    result: io::Result<u32>,
+    progress: SendBundleResult,
+    quarantined: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct SendBundle {
+    fd: NornFd,
+    ring: SendBufRing,
+    // Acquired by `configure`; dropped with the operation after its terminal
+    // completion, or when it is abandoned before submission.
+    claim: Option<SendClaim>,
+    progress: SendBundleProgress,
+}
+
+impl SendBundle {
+    pub(crate) fn new(fd: NornFd, ring: SendBufRing) -> Self {
+        Self {
+            fd,
+            ring,
+            claim: None,
+            progress: SendBundleProgress::default(),
+        }
+    }
+}
+
+// Safety: `NornFd` retains the socket and the `SendBufRing` retains the
+// registered group and its buffer storage through the terminal CQE. The SQE
+// references no other memory. Published buffers are never handed back to the
+// application; `reap` releases consumed buffers to the ring's free list only
+// after the CQE proves the kernel finished reading them, and the exclusive
+// claim makes kernel-head reconciliation attributable to this request.
+unsafe impl Operation for SendBundle {
+    type Completion = SendBundleCompletion;
+
+    fn configure(&mut self) -> io::Result<io_uring::squeue::Entry> {
+        let claim = self.ring.claim_sender().inspect_err(|_| {
+            if self.ring.is_quarantined() {
+                self.progress.mark_quarantined();
+            }
+        })?;
+        self.claim = Some(claim);
+        Ok(opcode::SendBundle::new(self.fd.fd(), self.ring.bgid()).build())
+    }
+
+    unsafe fn reap(&mut self, result: CQEResult) -> Self::Completion {
+        let synthetic = result.is_synthetic();
+        let (result, flags) = result.into_parts();
+        let (progress, quarantined) = match self.claim.as_mut() {
+            // A synthetic completion never reached the kernel.
+            Some(claim) if !synthetic => claim.complete(&result, flags),
+            _ => (SendBundleResult::default(), false),
+        };
+        SendBundleCompletion {
+            result,
+            progress,
+            quarantined,
+        }
+    }
+}
+
+impl Singleshot for SendBundle {
+    type Output = Result<SendBundleResult, SendBundleError>;
+
+    fn update(&mut self, completion: Self::Completion) {
+        // Each non-terminal CQE reports one transmitted bundle.
+        self.progress
+            .record(completion.progress, completion.quarantined);
+    }
+
+    fn complete(mut self, completion: Self::Completion) -> Self::Output {
+        self.progress
+            .record(completion.progress, completion.quarantined);
+        self.progress.finish(completion.result)
+    }
+}
+
 fn checked_scalar_len(len: usize, what: &'static str) -> io::Result<u32> {
     u32::try_from(len).map_err(|_| {
         io::Error::new(
@@ -2057,7 +2013,8 @@ impl Event {
 mod tests {
     use std::io::Write as _;
     use std::panic::{self, AssertUnwindSafe};
-    use std::pin::pin;
+    use std::pin::{pin, Pin};
+    use std::task::{Context, Poll as TaskPoll};
     use std::time::{Duration, Instant};
 
     use futures_core::Stream;
@@ -2066,7 +2023,7 @@ mod tests {
 
     use super::*;
 
-    fn drive_receive<T: RingReceive>(
+    fn drive_receive<T: RingReceive<Source = Socket>>(
         driver: &mut crate::Driver,
         stream: &mut Pin<Box<RingRecvStream<T>>>,
         cx: &mut Context<'_>,
@@ -2082,7 +2039,7 @@ mod tests {
         }
     }
 
-    fn receive_waiter_lifecycle<T: RingReceive>(shutdown: bool) {
+    fn receive_waiter_lifecycle<T: RingReceive<Source = Socket>>(shutdown: bool) {
         use norn_executor::park::{Park, ParkMode};
         let mut driver = crate::Driver::new(io_uring::IoUring::builder(), 8).unwrap();
         let _guard = driver.enter();
@@ -2097,14 +2054,14 @@ mod tests {
             .buf_len(1024)
             .build()
             .unwrap();
-        let mut stream = Box::pin(RingRecvStream::<T>::new(&socket, &ring, 0));
+        let mut stream = Box::pin(RingRecvStream::<T>::new(socket.clone(), &ring, 0));
         let (waker, count) = futures_test::task::new_count_waker();
         let mut cx = Context::from_waker(&waker);
         sender.send_to(b"first", address).unwrap();
         let held = drive_receive(&mut driver, &mut stream, &mut cx).unwrap();
         sender.send_to(b"second", address).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while stream.as_ref().get_ref().waiting.is_none() {
+        while !stream.as_ref().get_ref().is_waiting_for_buffers() {
             assert!(stream.as_mut().poll_next(&mut cx).is_pending());
             driver.park(ParkMode::NoPark).unwrap();
             assert!(
@@ -2112,7 +2069,7 @@ mod tests {
                 "ENOBUFS did not reach buffer wait"
             );
         }
-        assert!(stream.as_ref().get_ref().current.is_none());
+        assert!(!stream.as_ref().get_ref().has_current());
         let wakes = count.get();
         for _ in 0..64 {
             assert!(stream.as_mut().poll_next(&mut cx).is_pending());
@@ -2136,7 +2093,7 @@ mod tests {
             // notifications. A fresh receive must work after the buffer returns.
             drop(stream);
             drop(held);
-            let mut replacement = Box::pin(RingRecvStream::<T>::new(&socket, &ring, 0));
+            let mut replacement = Box::pin(RingRecvStream::<T>::new(socket.clone(), &ring, 0));
             drop(drive_receive(&mut driver, &mut replacement, &mut cx).unwrap());
         }
     }

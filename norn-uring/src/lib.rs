@@ -33,7 +33,8 @@
 //!
 //! - [`buf`]: stable buffer traits and adapters used by I/O operations.
 //! - [`block`]: typed commands for Linux block devices.
-//! - [`bufring`]: registered `io_uring` buffer-ring support.
+//! - [`bufring`]: registered `io_uring` buffer rings for receives, multishot reads,
+//!   and bundle sends.
 //! - [`fixedbuf`]: caller-owned buffers registered for fixed I/O.
 //! - [`fs`]: asynchronous filesystem operations.
 //! - [`net`]: asynchronous TCP and UDP networking.

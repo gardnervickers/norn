@@ -1,15 +1,22 @@
+use futures_core::Stream;
 use io_uring::types::FsyncFlags;
 use io_uring::{opcode, types};
+use smallvec::SmallVec;
 use std::io;
+use std::ops::Range;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::pin::Pin;
+use std::task::{ready, Context, Poll};
 
 use crate::buf::{set_init_checked, StableBuf, StableBufMut};
+use crate::bufring::stream::{RingReceive, RingRecvCompletion, RingRecvStream};
+use crate::bufring::{BufRingBuf, RecvBufRing};
 use crate::fd::{NornFd, UringFd};
 use crate::fixedbuf::FixedBuf;
 use crate::fs::opts;
-use crate::operation::{CQEResult, Operation, Singleshot};
+use crate::operation::{CQEResult, Multishot, Op, Operation, Singleshot};
 
 /// A reference to an open file on the filesystem.
 pub struct File {
@@ -24,6 +31,53 @@ pub struct PipeReader {
 /// The write end of a pipe.
 pub struct PipeWriter {
     fd: UringFd,
+}
+
+pin_project_lite::pin_project! {
+    /// A stream of buffers filled by a multishot pipe read.
+    ///
+    /// The stream ends when every writer has closed the pipe.
+    ///
+    /// Buffer exhaustion is absorbed as backpressure: reading waits for a
+    /// buffer return and re-arms without yielding ENOBUFS or discarding queued
+    /// data. Drop held buffers to allow progress. Ring quarantine yields a
+    /// terminal error; driver shutdown ends a stream waiting for buffers. Other
+    /// read errors remain terminal.
+    pub struct PipeReadRingMulti {
+        #[pin]
+        inner: Option<RingRecvStream<ReadRingMulti>>,
+    }
+}
+
+impl std::fmt::Debug for PipeReadRingMulti {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PipeReadRingMulti")
+            .field("done", &self.inner.is_none())
+            .finish()
+    }
+}
+
+impl Stream for PipeReadRingMulti {
+    type Item = io::Result<BufRingBuf>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let mut this = self.project();
+        let Some(inner) = this.inner.as_mut().as_pin_mut() else {
+            return Poll::Ready(None);
+        };
+        match ready!(inner.poll_next(cx)) {
+            // A zero-byte read selects no buffer and reports end of file.
+            Some(Ok(buffer)) if buffer.capacity() == 0 => {
+                this.inner.set(None);
+                Poll::Ready(None)
+            }
+            item @ Some(_) => Poll::Ready(item),
+            None => {
+                this.inner.set(None);
+                Poll::Ready(None)
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for File {
@@ -204,6 +258,82 @@ impl File {
             "fixed buffer and file must target the same driver"
         );
         let write = WriteFixedAt::new(self.fd.lease(), buf, offset);
+        self.fd.submit(write)
+    }
+
+    /// Read bytes into several segments of one registered fixed buffer.
+    ///
+    /// Each segment is a non-empty byte range relative to the buffer's
+    /// selected range, as exposed by [`FixedBuf::as_full_slice`]. The read
+    /// starts at `offset` and fills the segments in order. Overlapping segments
+    /// are permitted; later bytes overwrite earlier ones.
+    ///
+    /// Unlike [`File::read_fixed_at`], this does not change the buffer's
+    /// logical length because the filled bytes need not form a prefix. The
+    /// operation returns ownership of the buffer with the number of bytes read.
+    /// Requires Linux 6.15 or newer; earlier kernels report `EINVAL`.
+    ///
+    /// # Errors
+    ///
+    /// The request resolves with [`io::ErrorKind::InvalidInput`], without
+    /// being submitted, when `segments` is empty, contains more than 1024
+    /// segments, or contains an empty or out-of-range segment.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixed buffer was registered with another driver.
+    #[track_caller]
+    pub fn readv_fixed_at<B>(
+        &self,
+        buf: FixedBuf<B>,
+        segments: &[Range<usize>],
+        offset: u64,
+    ) -> impl crate::Request<Output = (io::Result<usize>, FixedBuf<B>)>
+    where
+        B: 'static,
+    {
+        assert!(
+            buf.same_driver(self.fd.handle()),
+            "fixed buffer and file must target the same driver"
+        );
+        let read = VectoredFixedAt::<B, false>::new(self.fd.lease(), buf, segments, offset);
+        self.fd.submit(read)
+    }
+
+    /// Write bytes gathered from several segments of one registered fixed
+    /// buffer.
+    ///
+    /// Each segment is a non-empty byte range relative to the buffer's
+    /// selected range, as exposed by [`FixedBuf::as_full_slice`]. The write
+    /// starts at `offset` and consumes the segments in order; segments may
+    /// overlap. The buffer's logical length is not used. The operation
+    /// returns ownership of the buffer with the number of bytes written.
+    /// Requires Linux 6.15 or newer; earlier kernels report `EINVAL`.
+    ///
+    /// # Errors
+    ///
+    /// The request resolves with [`io::ErrorKind::InvalidInput`], without
+    /// being submitted, when `segments` is empty, contains more than 1024
+    /// segments, or contains an empty or out-of-range segment.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixed buffer was registered with another driver.
+    #[track_caller]
+    pub fn writev_fixed_at<B>(
+        &self,
+        buf: FixedBuf<B>,
+        segments: &[Range<usize>],
+        offset: u64,
+    ) -> impl crate::Request<Output = (io::Result<usize>, FixedBuf<B>)>
+    where
+        B: 'static,
+    {
+        assert!(
+            buf.same_driver(self.fd.handle()),
+            "fixed buffer and file must target the same driver"
+        );
+        let write = VectoredFixedAt::<B, true>::new(self.fd.lease(), buf, segments, offset);
         self.fd.submit(write)
     }
 
@@ -443,6 +573,30 @@ impl PipeReader {
             flags,
         );
         self.fd.submit(splice).await
+    }
+
+    /// Read data using a multishot read operation and a provided buffer ring.
+    ///
+    /// Each item owns one selected ring buffer containing the bytes from one
+    /// read. Reads are sequential: one multishot read is armed at a time, and a
+    /// terminated read is replaced only after its terminal completion has been
+    /// consumed. Requires Linux 6.7 or newer.
+    ///
+    /// The kernel requires a pollable descriptor. Wrapping a regular file with
+    /// [`PipeReader::from_uring_fd`] yields a terminal `EBADFD` error.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the buffer ring was registered with another driver.
+    #[track_caller]
+    pub fn read_ring_multi(&self, ring: &RecvBufRing) -> PipeReadRingMulti {
+        assert!(
+            ring.same_driver(self.fd.handle()),
+            "buffer ring and pipe must target the same driver"
+        );
+        PipeReadRingMulti {
+            inner: Some(RingRecvStream::new(self.fd.clone_internal(), ring, 0)),
+        }
     }
 
     /// Duplicate bytes from this pipe into another pipe without consuming them.
@@ -763,6 +917,60 @@ where
     }
 }
 
+pub(crate) struct ReadRingMulti {
+    fd: NornFd,
+    ring: RecvBufRing,
+}
+
+// Safety: `NornFd` and `RecvBufRing` retain the descriptor and registered
+// group through the multishot terminal CQE. The SQE references no other
+// memory, and each selected buffer is held by an owned completion until it is
+// yielded or dropped.
+unsafe impl Operation for ReadRingMulti {
+    type Completion = RingRecvCompletion<BufRingBuf>;
+
+    fn configure(&mut self) -> io::Result<io_uring::squeue::Entry> {
+        self.ring.ensure_accepting_receives()?;
+        // The kernel requires a zero length so each read uses the whole
+        // selected buffer. Offset -1 reads from the current position.
+        Ok(opcode::ReadMulti::new(self.fd.fd(), 0, self.ring.bgid())
+            .offset(u64::MAX)
+            .build())
+    }
+
+    unsafe fn reap(&mut self, result: CQEResult) -> Self::Completion {
+        let (result, flags) = result.into_parts();
+        RingRecvCompletion {
+            result: result.and_then(|n| self.ring.get_buf_or_empty(n, flags)),
+            terminal: !io_uring::cqueue::more(flags),
+        }
+    }
+}
+
+impl Multishot for ReadRingMulti {
+    type Item = RingRecvCompletion<BufRingBuf>;
+
+    fn update(&mut self, completion: Self::Completion) -> Self::Item {
+        completion
+    }
+
+    fn complete(self, completion: Self::Completion) -> Option<Self::Item> {
+        Some(completion)
+    }
+}
+
+impl RingReceive for ReadRingMulti {
+    type Buffer = BufRingBuf;
+    type Source = UringFd;
+
+    fn receive(fd: &UringFd, ring: &RecvBufRing, _flags: i32) -> Op<Self> {
+        fd.submit(ReadRingMulti {
+            fd: fd.lease(),
+            ring: ring.clone(),
+        })
+    }
+}
+
 #[derive(Debug)]
 struct WriteFixedAt<B: 'static> {
     fd: NornFd,
@@ -800,6 +1008,119 @@ impl<B: 'static> Singleshot for WriteFixedAt<B> {
 
     fn complete(self, result: CQEResult) -> Self::Output {
         match result.result {
+            Ok(n) => (Ok(n as usize), self.buf),
+            Err(err) => (Err(err), self.buf),
+        }
+    }
+}
+
+/// The kernel's `UIO_MAXIOV` limit on one vectored request.
+const MAX_FIXED_SEGMENTS: usize = 1024;
+
+struct VectoredFixedAt<B: 'static, const WRITE: bool> {
+    fd: NornFd,
+    buf: FixedBuf<B>,
+    segments: SmallVec<[Range<usize>; 4]>,
+    iovecs: SmallVec<[libc::iovec; 4]>,
+    offset: u64,
+}
+
+impl<B: 'static, const WRITE: bool> VectoredFixedAt<B, WRITE> {
+    fn new(fd: NornFd, buf: FixedBuf<B>, segments: &[Range<usize>], offset: u64) -> Self {
+        Self {
+            fd,
+            buf,
+            segments: segments.iter().cloned().collect(),
+            iovecs: SmallVec::new(),
+            offset,
+        }
+    }
+
+    fn validate_segments(&self) -> io::Result<()> {
+        if self.segments.is_empty() || self.segments.len() > MAX_FIXED_SEGMENTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "fixed vectored I/O requires 1 to {MAX_FIXED_SEGMENTS} segments, got {}",
+                    self.segments.len()
+                ),
+            ));
+        }
+        let capacity = self.buf.capacity();
+        for segment in &self.segments {
+            if segment.start >= segment.end || segment.end > capacity {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "fixed vectored I/O segment {segment:?} is empty or exceeds the selected capacity {capacity}"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn submitted_len(&self) -> usize {
+        self.iovecs.iter().map(|iovec| iovec.iov_len).sum()
+    }
+}
+
+// Safety: `FixedBuf` owns its whole registered slot until the terminal CQE,
+// and the same-driver check happens before construction. Every segment is
+// validated to lie within the selected view, so the operation-owned iovecs
+// name only memory in the slot identified by `kernel_index`.
+unsafe impl<B: 'static, const WRITE: bool> Operation for VectoredFixedAt<B, WRITE> {
+    type Completion = CQEResult;
+
+    fn configure(&mut self) -> io::Result<io_uring::squeue::Entry> {
+        self.validate_segments()?;
+        let base = if WRITE {
+            self.buf.fixed_ptr().cast_mut()
+        } else {
+            self.buf.fixed_ptr_mut()
+        };
+        self.iovecs.clear();
+        for segment in &self.segments {
+            self.iovecs.push(libc::iovec {
+                // Safety: validation keeps the segment within the selected view.
+                iov_base: unsafe { base.add(segment.start) }.cast(),
+                iov_len: segment.end - segment.start,
+            });
+        }
+        let ptr = self.iovecs.as_ptr();
+        let len = self.iovecs.len() as u32;
+        let index = self.buf.kernel_index();
+        Ok(if WRITE {
+            opcode::WritevFixed::new(self.fd.fd(), ptr, len, index)
+                .offset(self.offset)
+                .build()
+        } else {
+            opcode::ReadvFixed::new(self.fd.fd(), ptr, len, index)
+                .offset(self.offset)
+                .build()
+        })
+    }
+
+    unsafe fn reap(&mut self, result: CQEResult) -> Self::Completion {
+        result
+    }
+}
+
+impl<B: 'static, const WRITE: bool> Singleshot for VectoredFixedAt<B, WRITE> {
+    type Output = (io::Result<usize>, FixedBuf<B>);
+
+    fn complete(self, result: CQEResult) -> Self::Output {
+        let submitted_len = self.submitted_len();
+        match result.result {
+            Ok(n) if n as usize > submitted_len => (
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "kernel reported {n} bytes for fixed vectored I/O of {submitted_len} bytes"
+                    ),
+                )),
+                self.buf,
+            ),
             Ok(n) => (Ok(n as usize), self.buf),
             Err(err) => (Err(err), self.buf),
         }
