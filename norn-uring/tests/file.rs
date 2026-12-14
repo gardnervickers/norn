@@ -454,6 +454,155 @@ fn readv_writev() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn ranged_fsync_and_fdatasync() -> Result<(), Box<dyn std::error::Error>> {
+    util::with_test_env(|| async {
+        let dir = util::ThreadNameTestDir::new();
+        let path = dir.join("ranged-sync");
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).truncate(true).write(true).read(true);
+        let file = opts.open(&path).await?;
+
+        let (res, _) = file.write_at(vec![7u8; 8192], 0).await;
+        assert_eq!(res?, 8192);
+        file.fsync_range(0, 8192).await?;
+        file.fdatasync_range(4096, 4096).await?;
+        // A range past EOF is valid and has nothing to write back.
+        file.fdatasync_range(1 << 20, 1).await?;
+
+        for (offset, len) in [(0, 0), (4096, 0), (i64::MAX as u64, 1), (u64::MAX, 1)] {
+            let err = file.fsync_range(offset, len).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            let err = file.fdatasync_range(offset, len).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+
+        // A rejected request leaves the file usable.
+        file.sync().await?;
+        file.close().await?;
+        assert_eq!(std::fs::read(&path)?, vec![7u8; 8192]);
+        Ok(())
+    })
+}
+
+#[test]
+fn read_write_options_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+    util::with_test_env(|| async {
+        let dir = util::ThreadNameTestDir::new();
+        let path = dir.join("rw-options");
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).truncate(true).write(true).read(true);
+        let file = opts.open(&path).await?;
+
+        let dsync = fs::WriteOptions::new().dsync(true);
+        let (res, _) = file.write_at_with(&b"hello "[..], 0, dsync).await;
+        assert_eq!(res?, 6);
+
+        let sync = fs::WriteOptions::new().sync(true);
+        let bufs = vec![
+            Bytes::from_static(b"vectored "),
+            Bytes::from_static(b"and "),
+        ];
+        let (res, _) = file.writev_at_with(bufs, 6, sync).await;
+        assert_eq!(res?, 13);
+
+        // Regular files ignore write streams, so placement hints never change
+        // the bytes written.
+        let pool = norn_uring::Handle::current().register_fixed_buffers(vec![[0u8; 16]])?;
+        let mut buffer = pool.try_acquire()?;
+        buffer.set_payload(b"fixed")?;
+        let stream = fs::WriteOptions::new()
+            .dsync(true)
+            .stream(fs::WriteStream::new(1));
+        let (res, mut buffer) = file.write_fixed_at_with(buffer, 19, stream).await;
+        assert_eq!(res?, 5);
+        assert_eq!(std::fs::read(&path)?, b"hello vectored and fixed");
+
+        let read_opts = fs::ReadOptions::new();
+        let (res, buf) = file.read_at_with(vec![0u8; 5], 0, read_opts).await;
+        assert_eq!(res?, 5);
+        assert_eq!(buf, b"hello");
+
+        let bufs = vec![vec![0u8; 9], vec![0u8; 4]];
+        let (res, bufs) = file.readv_at_with(bufs, 6, read_opts).await;
+        assert_eq!(res?, 13);
+        assert_eq!(bufs[0], b"vectored ");
+        assert_eq!(bufs[1], b"and ");
+
+        buffer.clear();
+        let (res, buffer) = file.read_fixed_at_with(buffer, 19, read_opts).await;
+        assert_eq!(res?, 5);
+        assert_eq!(&*buffer, b"fixed");
+        drop(buffer);
+        assert_eq!(pool.unregister()?.len(), 1);
+
+        file.close().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn nowait_reads_complete_or_report_would_block() -> Result<(), Box<dyn std::error::Error>> {
+    util::with_test_env(|| async {
+        let dir = util::ThreadNameTestDir::new();
+        let path = dir.join("nowait");
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).truncate(true).write(true).read(true);
+        let file = opts.open(&path).await?;
+        file.write_at(&b"cached"[..], 0).await.0?;
+
+        let nowait = fs::ReadOptions::new().nowait(true);
+        let (res, buf) = file.read_at_with(vec![0u8; 6], 0, nowait).await;
+        match res {
+            Ok(n) => assert_eq!(&buf[..n], &b"cached"[..n]),
+            Err(err) => assert!(
+                err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(libc::EOPNOTSUPP),
+                "unexpected nowait error: {err}"
+            ),
+        }
+
+        file.close().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn unsupported_rw_flags_fail_without_losing_buffers() -> Result<(), Box<dyn std::error::Error>> {
+    util::with_test_env(|| async {
+        // `/dev/null` does not support uncached buffered I/O. Kernels before
+        // 6.14 reject the unknown flag with the same error, so this observes
+        // that the flag reaches the kernel on every supported version.
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true);
+        let file = opts.open("/dev/null").await?;
+
+        let read_opts = fs::ReadOptions::new().dontcache(true);
+        let (res, buf) = file.read_at_with(vec![1u8; 4], 0, read_opts).await;
+        assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::EOPNOTSUPP));
+        assert_eq!(buf, [1u8; 4]);
+
+        let write_opts = fs::WriteOptions::new().dontcache(true);
+        let (res, buf) = file.write_at_with(vec![2u8; 4], 0, write_opts).await;
+        assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::EOPNOTSUPP));
+        assert_eq!(buf, [2u8; 4]);
+
+        let bufs = vec![vec![3u8; 2]];
+        let (res, bufs) = file.writev_at_with(bufs, 0, write_opts).await;
+        assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::EOPNOTSUPP));
+        assert_eq!(bufs, [vec![3u8; 2]]);
+
+        // Default options submit the plain request, which `/dev/null` accepts.
+        let (res, _) = file
+            .write_at_with(vec![4u8; 4], 0, fs::WriteOptions::new())
+            .await;
+        assert_eq!(res?, 4);
+
+        file.close().await?;
+        Ok(())
+    })
+}
+
+#[test]
 fn set_len() -> Result<(), Box<dyn std::error::Error>> {
     util::with_test_env(|| async {
         let dir = util::ThreadNameTestDir::new();

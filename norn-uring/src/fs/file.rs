@@ -9,6 +9,7 @@ use crate::buf::{set_init_checked, StableBuf, StableBufMut};
 use crate::fd::{NornFd, UringFd};
 use crate::fixedbuf::FixedBuf;
 use crate::fs::opts;
+use crate::fs::rw_opts::{ReadOptions, RwParams, WriteOptions};
 use crate::operation::{CQEResult, Operation, Singleshot};
 
 /// A reference to an open file on the filesystem.
@@ -229,21 +230,196 @@ impl File {
         self.fd.submit(write).await
     }
 
+    /// Read bytes into the specified buffer with per-operation options.
+    ///
+    /// This behaves like [`File::read_at`] with the flags in `opts` applied
+    /// to this read only.
+    pub fn read_at_with<B>(
+        &self,
+        buf: B,
+        offset: u64,
+        opts: ReadOptions,
+    ) -> impl crate::Request<Output = (io::Result<usize>, B)>
+    where
+        B: StableBufMut + 'static,
+    {
+        let read = ReadAt::with_options(self.fd.lease(), buf, offset, opts);
+        self.fd.submit(read)
+    }
+
+    /// Write the specified buffer with per-operation options.
+    ///
+    /// This behaves like [`File::write_at`] with the flags and write stream
+    /// in `opts` applied to this write only.
+    pub fn write_at_with<B>(
+        &self,
+        buf: B,
+        offset: u64,
+        opts: WriteOptions,
+    ) -> impl crate::Request<Output = (io::Result<usize>, B)>
+    where
+        B: StableBuf + 'static,
+    {
+        let write = WriteAt::with_options(self.fd.lease(), buf, offset, opts);
+        self.fd.submit(write)
+    }
+
+    /// Read into a registered fixed buffer with per-operation options.
+    ///
+    /// This behaves like [`File::read_fixed_at`] with the flags in `opts`
+    /// applied to this read only.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixed buffer was registered with another driver.
+    #[track_caller]
+    pub fn read_fixed_at_with<B>(
+        &self,
+        buf: FixedBuf<B>,
+        offset: u64,
+        opts: ReadOptions,
+    ) -> impl crate::Request<Output = (io::Result<usize>, FixedBuf<B>)>
+    where
+        B: 'static,
+    {
+        assert!(
+            buf.same_driver(self.fd.handle()),
+            "fixed buffer and file must target the same driver"
+        );
+        let read = ReadFixedAt::with_options(self.fd.lease(), buf, offset, opts);
+        self.fd.submit(read)
+    }
+
+    /// Write a registered fixed buffer's payload with per-operation options.
+    ///
+    /// This behaves like [`File::write_fixed_at`] with the flags and write
+    /// stream in `opts` applied to this write only.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixed buffer was registered with another driver.
+    #[track_caller]
+    pub fn write_fixed_at_with<B>(
+        &self,
+        buf: FixedBuf<B>,
+        offset: u64,
+        opts: WriteOptions,
+    ) -> impl crate::Request<Output = (io::Result<usize>, FixedBuf<B>)>
+    where
+        B: 'static,
+    {
+        assert!(
+            buf.same_driver(self.fd.handle()),
+            "fixed buffer and file must target the same driver"
+        );
+        let write = WriteFixedAt::with_options(self.fd.lease(), buf, offset, opts);
+        self.fd.submit(write)
+    }
+
+    /// Read into a set of buffers with per-operation options.
+    ///
+    /// This behaves like [`File::readv_at`] with the flags in `opts` applied
+    /// to this read only.
+    pub async fn readv_at_with<B>(
+        &self,
+        bufs: Vec<B>,
+        offset: u64,
+        opts: ReadOptions,
+    ) -> (io::Result<usize>, Vec<B>)
+    where
+        B: StableBufMut + 'static,
+    {
+        let read = ReadVectoredAt::with_options(self.fd.lease(), bufs, offset, opts);
+        self.fd.submit(read).await
+    }
+
+    /// Write a set of buffers with per-operation options.
+    ///
+    /// This behaves like [`File::writev_at`] with the flags and write stream
+    /// in `opts` applied to this write only.
+    pub async fn writev_at_with<B>(
+        &self,
+        bufs: Vec<B>,
+        offset: u64,
+        opts: WriteOptions,
+    ) -> (io::Result<usize>, Vec<B>)
+    where
+        B: StableBuf + 'static,
+    {
+        let write = WriteVectoredAt::with_options(self.fd.lease(), bufs, offset, opts);
+        self.fd.submit(write).await
+    }
+
     /// Sync the file and metadata to disk.
     pub fn sync(&self) -> impl crate::Request<Output = io::Result<()>> {
         let flags = FsyncFlags::empty();
-        let sync = Sync::new(self.fd.lease(), flags);
+        let sync = Sync::new(self.fd.lease(), flags, SyncExtent::File);
         self.fd.submit(sync)
     }
 
     /// Sync only the data in the file to disk.
     pub fn datasync(&self) -> impl crate::Request<Output = io::Result<()>> {
         let flags = FsyncFlags::DATASYNC;
-        let sync = Sync::new(self.fd.lease(), flags);
+        let sync = Sync::new(self.fd.lease(), flags, SyncExtent::File);
+        self.fd.submit(sync)
+    }
+
+    /// Sync `len` bytes starting at `offset`, plus file metadata, to disk.
+    ///
+    /// This is `fsync(2)` restricted to a byte range (`vfs_fsync_range`): a
+    /// successful completion makes at least the requested bytes and all file
+    /// metadata durable. Filesystems may write back more than the range.
+    /// Unlike [`File::sync_range`], this waits for durability.
+    ///
+    /// As with every `io_uring` request, this is unordered with respect to
+    /// other in-flight operations; await the writes it should cover first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] without submitting when `len`
+    /// is zero or `offset + len` exceeds `i64::MAX`. Returns the kernel's
+    /// error when the sync fails.
+    pub fn fsync_range(
+        &self,
+        offset: u64,
+        len: u32,
+    ) -> impl crate::Request<Output = io::Result<()>> {
+        let extent = SyncExtent::Range { offset, len };
+        let sync = Sync::new(self.fd.lease(), FsyncFlags::empty(), extent);
+        self.fd.submit(sync)
+    }
+
+    /// Sync `len` bytes starting at `offset` to disk with `fdatasync(2)`
+    /// semantics.
+    ///
+    /// A successful completion makes at least the requested bytes, and the
+    /// metadata needed to read them back, durable. Filesystems may write back
+    /// more than the range. Unlike [`File::sync_range`], this waits for
+    /// durability.
+    ///
+    /// As with every `io_uring` request, this is unordered with respect to
+    /// other in-flight operations; await the writes it should cover first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] without submitting when `len`
+    /// is zero or `offset + len` exceeds `i64::MAX`. Returns the kernel's
+    /// error when the sync fails.
+    pub fn fdatasync_range(
+        &self,
+        offset: u64,
+        len: u32,
+    ) -> impl crate::Request<Output = io::Result<()>> {
+        let extent = SyncExtent::Range { offset, len };
+        let sync = Sync::new(self.fd.lease(), FsyncFlags::DATASYNC, extent);
         self.fd.submit(sync)
     }
 
     /// Sync a range of the file.
+    ///
+    /// This maps to `sync_file_range(2)`, which starts or waits for writeback
+    /// but does not flush metadata or device caches. Use
+    /// [`File::fsync_range`] or [`File::fdatasync_range`] for durability.
     pub fn sync_range(
         &self,
         offset: u64,
@@ -602,11 +778,12 @@ fn u64_to_off_t(len: u64, what: &'static str) -> io::Result<libc::off_t> {
 }
 
 #[derive(Debug)]
-struct ReadAt<B> {
+struct ReadAt<B, O = ()> {
     fd: NornFd,
     buf: B,
     offset: u64,
     submitted_len: usize,
+    opts: O,
 }
 
 impl<B> ReadAt<B>
@@ -614,21 +791,32 @@ where
     B: StableBufMut,
 {
     fn new(fd: NornFd, buf: B, offset: u64) -> Self {
+        Self::with_options(fd, buf, offset, ())
+    }
+}
+
+impl<B, O> ReadAt<B, O>
+where
+    B: StableBufMut,
+{
+    fn with_options(fd: NornFd, buf: B, offset: u64, opts: O) -> Self {
         let submitted_len = buf.bytes_remaining();
         Self {
             fd,
             buf,
             offset,
             submitted_len,
+            opts,
         }
     }
 }
 
 // Safety: `NornFd` retains the descriptor and the owned `StableBufMut` keeps
 // the writable region stable and exclusive through the terminal CQE.
-unsafe impl<B> Operation for ReadAt<B>
+unsafe impl<B, O> Operation for ReadAt<B, O>
 where
     B: StableBufMut,
+    O: RwParams,
 {
     type Completion = CQEResult;
 
@@ -637,6 +825,7 @@ where
         let buf = self.buf.stable_ptr_mut();
         Ok(opcode::Read::new(self.fd.fd(), buf, len)
             .offset(self.offset)
+            .rw_flags(self.opts.rw_flags())
             .build())
     }
 
@@ -645,9 +834,10 @@ where
     }
 }
 
-impl<B> Singleshot for ReadAt<B>
+impl<B, O> Singleshot for ReadAt<B, O>
 where
     B: StableBufMut,
+    O: RwParams,
 {
     type Output = (io::Result<usize>, B);
 
@@ -668,21 +858,33 @@ where
 }
 
 #[derive(Debug)]
-struct ReadFixedAt<B: 'static> {
+struct ReadFixedAt<B: 'static, O = ()> {
     fd: NornFd,
     buf: FixedBuf<B>,
     offset: u64,
+    opts: O,
 }
 
 impl<B: 'static> ReadFixedAt<B> {
     fn new(fd: NornFd, buf: FixedBuf<B>, offset: u64) -> Self {
-        Self { fd, buf, offset }
+        Self::with_options(fd, buf, offset, ())
+    }
+}
+
+impl<B: 'static, O> ReadFixedAt<B, O> {
+    fn with_options(fd: NornFd, buf: FixedBuf<B>, offset: u64, opts: O) -> Self {
+        Self {
+            fd,
+            buf,
+            offset,
+            opts,
+        }
     }
 }
 
 // Safety: `FixedBuf` owns the registered slot until the terminal CQE and the
 // same-driver check is performed before this operation is constructed.
-unsafe impl<B: 'static> Operation for ReadFixedAt<B> {
+unsafe impl<B: 'static, O: RwParams> Operation for ReadFixedAt<B, O> {
     type Completion = CQEResult;
 
     fn configure(&mut self) -> io::Result<io_uring::squeue::Entry> {
@@ -691,6 +893,7 @@ unsafe impl<B: 'static> Operation for ReadFixedAt<B> {
         let index = self.buf.kernel_index();
         Ok(opcode::ReadFixed::new(self.fd.fd(), ptr, len, index)
             .offset(self.offset)
+            .rw_flags(self.opts.rw_flags())
             .build())
     }
 
@@ -699,7 +902,7 @@ unsafe impl<B: 'static> Operation for ReadFixedAt<B> {
     }
 }
 
-impl<B: 'static> Singleshot for ReadFixedAt<B> {
+impl<B: 'static, O: RwParams> Singleshot for ReadFixedAt<B, O> {
     type Output = (io::Result<usize>, FixedBuf<B>);
 
     fn complete(mut self, result: CQEResult) -> Self::Output {
@@ -716,23 +919,36 @@ impl<B: 'static> Singleshot for ReadFixedAt<B> {
     }
 }
 
-struct WriteAt<B> {
+struct WriteAt<B, O = ()> {
     fd: NornFd,
     buf: B,
     offset: u64,
+    opts: O,
 }
 
 impl<B> WriteAt<B> {
     fn new(fd: NornFd, buf: B, offset: u64) -> Self {
-        Self { fd, buf, offset }
+        Self::with_options(fd, buf, offset, ())
+    }
+}
+
+impl<B, O> WriteAt<B, O> {
+    fn with_options(fd: NornFd, buf: B, offset: u64, opts: O) -> Self {
+        Self {
+            fd,
+            buf,
+            offset,
+            opts,
+        }
     }
 }
 
 // Safety: `NornFd` retains the descriptor and the owned `StableBuf` keeps its
 // initialized bytes stable through every kernel read.
-unsafe impl<B> Operation for WriteAt<B>
+unsafe impl<B, O> Operation for WriteAt<B, O>
 where
     B: StableBuf,
+    O: RwParams,
 {
     type Completion = CQEResult;
 
@@ -741,6 +957,8 @@ where
         let buf = self.buf.stable_ptr();
         Ok(opcode::Write::new(self.fd.fd(), buf, len)
             .offset(self.offset)
+            .rw_flags(self.opts.rw_flags())
+            .write_stream(self.opts.write_stream())
             .build())
     }
 
@@ -749,9 +967,10 @@ where
     }
 }
 
-impl<B> Singleshot for WriteAt<B>
+impl<B, O> Singleshot for WriteAt<B, O>
 where
     B: StableBuf,
+    O: RwParams,
 {
     type Output = (io::Result<usize>, B);
 
@@ -764,21 +983,33 @@ where
 }
 
 #[derive(Debug)]
-struct WriteFixedAt<B: 'static> {
+struct WriteFixedAt<B: 'static, O = ()> {
     fd: NornFd,
     buf: FixedBuf<B>,
     offset: u64,
+    opts: O,
 }
 
 impl<B: 'static> WriteFixedAt<B> {
     fn new(fd: NornFd, buf: FixedBuf<B>, offset: u64) -> Self {
-        Self { fd, buf, offset }
+        Self::with_options(fd, buf, offset, ())
+    }
+}
+
+impl<B: 'static, O> WriteFixedAt<B, O> {
+    fn with_options(fd: NornFd, buf: FixedBuf<B>, offset: u64, opts: O) -> Self {
+        Self {
+            fd,
+            buf,
+            offset,
+            opts,
+        }
     }
 }
 
 // Safety: `FixedBuf` owns the initialized registered payload until the
 // terminal CQE and the same-driver check happens before construction.
-unsafe impl<B: 'static> Operation for WriteFixedAt<B> {
+unsafe impl<B: 'static, O: RwParams> Operation for WriteFixedAt<B, O> {
     type Completion = CQEResult;
 
     fn configure(&mut self) -> io::Result<io_uring::squeue::Entry> {
@@ -787,6 +1018,8 @@ unsafe impl<B: 'static> Operation for WriteFixedAt<B> {
         let index = self.buf.kernel_index();
         Ok(opcode::WriteFixed::new(self.fd.fd(), ptr, len, index)
             .offset(self.offset)
+            .rw_flags(self.opts.rw_flags())
+            .write_stream(self.opts.write_stream())
             .build())
     }
 
@@ -795,7 +1028,7 @@ unsafe impl<B: 'static> Operation for WriteFixedAt<B> {
     }
 }
 
-impl<B: 'static> Singleshot for WriteFixedAt<B> {
+impl<B: 'static, O: RwParams> Singleshot for WriteFixedAt<B, O> {
     type Output = (io::Result<usize>, FixedBuf<B>);
 
     fn complete(self, result: CQEResult) -> Self::Output {
@@ -806,29 +1039,38 @@ impl<B: 'static> Singleshot for WriteFixedAt<B> {
     }
 }
 
-struct ReadVectoredAt<B> {
+struct ReadVectoredAt<B, O = ()> {
     fd: NornFd,
     bufs: Vec<B>,
     iovecs: Vec<libc::iovec>,
     offset: u64,
+    opts: O,
 }
 
 impl<B> ReadVectoredAt<B> {
     fn new(fd: NornFd, bufs: Vec<B>, offset: u64) -> Self {
+        Self::with_options(fd, bufs, offset, ())
+    }
+}
+
+impl<B, O> ReadVectoredAt<B, O> {
+    fn with_options(fd: NornFd, bufs: Vec<B>, offset: u64, opts: O) -> Self {
         Self {
             fd,
             bufs,
             iovecs: Vec::new(),
             offset,
+            opts,
         }
     }
 }
 
 // Safety: every owned `StableBufMut` remains live and exclusive, and the
 // operation-owned iovec array is built only after the operation is pinned.
-unsafe impl<B> Operation for ReadVectoredAt<B>
+unsafe impl<B, O> Operation for ReadVectoredAt<B, O>
 where
     B: StableBufMut,
+    O: RwParams,
 {
     type Completion = CQEResult;
 
@@ -847,6 +1089,7 @@ where
         let len = this.iovecs.len() as u32;
         Ok(opcode::Readv::new(this.fd.fd(), ptr, len)
             .offset(this.offset)
+            .rw_flags(this.opts.rw_flags())
             .build())
     }
 
@@ -855,9 +1098,10 @@ where
     }
 }
 
-impl<B> Singleshot for ReadVectoredAt<B>
+impl<B, O> Singleshot for ReadVectoredAt<B, O>
 where
     B: StableBufMut,
+    O: RwParams,
 {
     type Output = (io::Result<usize>, Vec<B>);
 
@@ -896,29 +1140,38 @@ where
     }
 }
 
-struct WriteVectoredAt<B> {
+struct WriteVectoredAt<B, O = ()> {
     fd: NornFd,
     bufs: Vec<B>,
     iovecs: Vec<libc::iovec>,
     offset: u64,
+    opts: O,
 }
 
 impl<B> WriteVectoredAt<B> {
     fn new(fd: NornFd, bufs: Vec<B>, offset: u64) -> Self {
+        Self::with_options(fd, bufs, offset, ())
+    }
+}
+
+impl<B, O> WriteVectoredAt<B, O> {
+    fn with_options(fd: NornFd, bufs: Vec<B>, offset: u64, opts: O) -> Self {
         Self {
             fd,
             bufs,
             iovecs: Vec::new(),
             offset,
+            opts,
         }
     }
 }
 
 // Safety: every owned `StableBuf` remains live, and the operation-owned iovec
 // array is built only after the operation is pinned.
-unsafe impl<B> Operation for WriteVectoredAt<B>
+unsafe impl<B, O> Operation for WriteVectoredAt<B, O>
 where
     B: StableBuf,
+    O: RwParams,
 {
     type Completion = CQEResult;
 
@@ -937,6 +1190,8 @@ where
         let len = this.iovecs.len() as u32;
         Ok(opcode::Writev::new(this.fd.fd(), ptr, len)
             .offset(this.offset)
+            .rw_flags(this.opts.rw_flags())
+            .write_stream(this.opts.write_stream())
             .build())
     }
 
@@ -945,9 +1200,10 @@ where
     }
 }
 
-impl<B> Singleshot for WriteVectoredAt<B>
+impl<B, O> Singleshot for WriteVectoredAt<B, O>
 where
     B: StableBuf,
+    O: RwParams,
 {
     type Output = (io::Result<usize>, Vec<B>);
 
@@ -1124,14 +1380,46 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncExtent {
+    File,
+    Range { offset: u64, len: u32 },
+}
+
+impl SyncExtent {
+    /// Return the SQE `off` and `len` fields for this extent.
+    ///
+    /// The kernel syncs the inclusive range `off..=off + len`, and treats a
+    /// non-positive end as the whole file. An empty range, or one whose end
+    /// exceeds `loff_t::MAX`, would silently sync something other than the
+    /// requested bytes, so it is rejected.
+    fn encode(self) -> io::Result<(u64, u32)> {
+        match self {
+            SyncExtent::File => Ok((0, 0)),
+            SyncExtent::Range { len: 0, .. } => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "fsync range length must be nonzero",
+            )),
+            SyncExtent::Range { offset, len } => match offset.checked_add(u64::from(len)) {
+                Some(end) if end <= i64::MAX as u64 => Ok((offset, len)),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "fsync range end exceeds loff_t::MAX",
+                )),
+            },
+        }
+    }
+}
+
 struct Sync {
     fd: NornFd,
     flags: FsyncFlags,
+    extent: SyncExtent,
 }
 
 impl Sync {
-    fn new(fd: NornFd, flags: FsyncFlags) -> Self {
-        Self { fd, flags }
+    fn new(fd: NornFd, flags: FsyncFlags, extent: SyncExtent) -> Self {
+        Self { fd, flags, extent }
     }
 }
 
@@ -1140,7 +1428,12 @@ unsafe impl Operation for Sync {
     type Completion = CQEResult;
 
     fn configure(&mut self) -> io::Result<io_uring::squeue::Entry> {
-        Ok(opcode::Fsync::new(self.fd.fd()).flags(self.flags).build())
+        let (offset, len) = self.extent.encode()?;
+        Ok(opcode::Fsync::new(self.fd.fd())
+            .offset(offset)
+            .len(len)
+            .flags(self.flags)
+            .build())
     }
 
     unsafe fn reap(&mut self, result: CQEResult) -> Self::Completion {
@@ -1433,5 +1726,193 @@ mod layout_tests {
 
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert!(bufs[0].is_empty());
+    }
+
+    fn sqe_bytes(entry: &io_uring::squeue::Entry) -> [u8; 64] {
+        // Safety: `squeue::Entry` is a `repr(C)` wrapper around the 64-byte
+        // kernel SQE, and every bit pattern is a valid byte array.
+        unsafe { std::mem::transmute_copy(entry) }
+    }
+
+    fn sqe_off(sqe: &[u8; 64]) -> u64 {
+        u64::from_ne_bytes(sqe[8..16].try_into().unwrap())
+    }
+
+    fn sqe_len(sqe: &[u8; 64]) -> u32 {
+        u32::from_ne_bytes(sqe[24..28].try_into().unwrap())
+    }
+
+    fn sqe_rw_flags(sqe: &[u8; 64]) -> i32 {
+        i32::from_ne_bytes(sqe[28..32].try_into().unwrap())
+    }
+
+    // `write_stream` is the first byte of the union at offset 44, shared with
+    // `splice_fd_in` and `file_index`.
+    fn sqe_write_stream(sqe: &[u8; 64]) -> u8 {
+        sqe[44]
+    }
+
+    fn write_opts() -> WriteOptions {
+        WriteOptions::new()
+            .dsync(true)
+            .stream(crate::fs::WriteStream::new(3))
+    }
+
+    #[test]
+    fn default_rw_operations_encode_no_flags_or_stream() {
+        let entries = [
+            ReadAt::new(test_fd(), Vec::with_capacity(4), 0)
+                .configure()
+                .unwrap(),
+            WriteAt::new(test_fd(), b"data".as_slice(), 0)
+                .configure()
+                .unwrap(),
+            ReadVectoredAt::new(test_fd(), vec![Vec::with_capacity(4)], 0)
+                .configure()
+                .unwrap(),
+            WriteVectoredAt::new(test_fd(), vec![b"data".as_slice()], 0)
+                .configure()
+                .unwrap(),
+        ];
+        for entry in &entries {
+            let sqe = sqe_bytes(entry);
+            assert_eq!(sqe_rw_flags(&sqe), 0);
+            assert_eq!(&sqe[44..48], &[0; 4]);
+        }
+    }
+
+    #[test]
+    fn read_options_encode_rw_flags() {
+        let opts = ReadOptions::new().nowait(true);
+
+        let entry = ReadAt::with_options(test_fd(), Vec::with_capacity(4), 9, opts)
+            .configure()
+            .unwrap();
+        let sqe = sqe_bytes(&entry);
+        assert_eq!(entry.get_opcode(), opcode::Read::CODE.into());
+        assert_eq!(sqe_off(&sqe), 9);
+        assert_eq!(sqe_rw_flags(&sqe), libc::RWF_NOWAIT);
+        assert_eq!(sqe_write_stream(&sqe), 0);
+
+        let entry = ReadVectoredAt::with_options(test_fd(), vec![Vec::with_capacity(4)], 9, opts)
+            .configure()
+            .unwrap();
+        let sqe = sqe_bytes(&entry);
+        assert_eq!(entry.get_opcode(), opcode::Readv::CODE.into());
+        assert_eq!(sqe_rw_flags(&sqe), libc::RWF_NOWAIT);
+        assert_eq!(sqe_write_stream(&sqe), 0);
+    }
+
+    #[test]
+    fn write_options_encode_rw_flags_and_stream() {
+        let entry = WriteAt::with_options(test_fd(), b"data".as_slice(), 9, write_opts())
+            .configure()
+            .unwrap();
+        let sqe = sqe_bytes(&entry);
+        assert_eq!(entry.get_opcode(), opcode::Write::CODE.into());
+        assert_eq!(sqe_off(&sqe), 9);
+        assert_eq!(sqe_rw_flags(&sqe), libc::RWF_DSYNC);
+        assert_eq!(sqe_write_stream(&sqe), 3);
+
+        let entry =
+            WriteVectoredAt::with_options(test_fd(), vec![b"data".as_slice()], 9, write_opts())
+                .configure()
+                .unwrap();
+        let sqe = sqe_bytes(&entry);
+        assert_eq!(entry.get_opcode(), opcode::Writev::CODE.into());
+        assert_eq!(sqe_rw_flags(&sqe), libc::RWF_DSYNC);
+        assert_eq!(sqe_write_stream(&sqe), 3);
+    }
+
+    #[test]
+    fn fixed_options_encode_rw_flags_and_stream() {
+        let driver = crate::Driver::new(io_uring::IoUring::builder(), 8).unwrap();
+        let pool = driver
+            .handle()
+            .register_fixed_buffers(vec![vec![0u8; 16], vec![0u8; 16]])
+            .unwrap();
+
+        let opts = ReadOptions::new().nowait(true);
+        let mut read = ReadFixedAt::with_options(test_fd(), pool.try_acquire().unwrap(), 5, opts);
+        let entry = read.configure().unwrap();
+        let sqe = sqe_bytes(&entry);
+        assert_eq!(entry.get_opcode(), opcode::ReadFixed::CODE.into());
+        assert_eq!(sqe_off(&sqe), 5);
+        assert_eq!(sqe_rw_flags(&sqe), libc::RWF_NOWAIT);
+        assert_eq!(sqe_write_stream(&sqe), 0);
+
+        let mut write =
+            WriteFixedAt::with_options(test_fd(), pool.try_acquire().unwrap(), 5, write_opts());
+        let entry = write.configure().unwrap();
+        let sqe = sqe_bytes(&entry);
+        assert_eq!(entry.get_opcode(), opcode::WriteFixed::CODE.into());
+        assert_eq!(sqe_rw_flags(&sqe), libc::RWF_DSYNC);
+        assert_eq!(sqe_write_stream(&sqe), 3);
+
+        drop((read, write));
+        pool.unregister().unwrap();
+    }
+
+    #[test]
+    fn whole_file_sync_encodes_zero_range() {
+        for flags in [FsyncFlags::empty(), FsyncFlags::DATASYNC] {
+            let entry = Sync::new(test_fd(), flags, SyncExtent::File)
+                .configure()
+                .unwrap();
+            let sqe = sqe_bytes(&entry);
+            assert_eq!(entry.get_opcode(), opcode::Fsync::CODE.into());
+            assert_eq!(sqe_off(&sqe), 0);
+            assert_eq!(sqe_len(&sqe), 0);
+            assert_eq!(
+                u32::from_ne_bytes(sqe[28..32].try_into().unwrap()),
+                flags.bits()
+            );
+        }
+    }
+
+    #[test]
+    fn ranged_sync_encodes_offset_and_len() {
+        let extent = SyncExtent::Range {
+            offset: 4096,
+            len: 512,
+        };
+        let entry = Sync::new(test_fd(), FsyncFlags::DATASYNC, extent)
+            .configure()
+            .unwrap();
+        let sqe = sqe_bytes(&entry);
+        assert_eq!(sqe_off(&sqe), 4096);
+        assert_eq!(sqe_len(&sqe), 512);
+        assert_eq!(
+            u32::from_ne_bytes(sqe[28..32].try_into().unwrap()),
+            FsyncFlags::DATASYNC.bits()
+        );
+    }
+
+    #[test]
+    fn ranged_sync_rejects_ranges_the_kernel_would_widen() {
+        let max = i64::MAX as u64;
+        for (offset, len) in [(0, 0), (4096, 0), (max, 1), (u64::MAX, 1), (max - 1, 2)] {
+            let err = SyncExtent::Range { offset, len }.encode().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{offset} {len}");
+        }
+
+        assert_eq!(
+            SyncExtent::Range {
+                offset: max - 1,
+                len: 1
+            }
+            .encode()
+            .unwrap(),
+            (max - 1, 1)
+        );
+        assert_eq!(
+            SyncExtent::Range {
+                offset: 0,
+                len: u32::MAX
+            }
+            .encode()
+            .unwrap(),
+            (0, u32::MAX)
+        );
     }
 }
