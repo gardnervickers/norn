@@ -168,7 +168,9 @@ The project is intentionally not general-purpose today; APIs are still in flux i
   - noop submission pressure,
   - file open/read/write,
   - tcp accept/echo,
-  - udp send/recv, bufring usage, exhaustion, close behavior.
+  - udp send/recv, bufring usage, exhaustion, close behavior,
+  - private futex wait/wake/vectored wait, cancellation, cross-thread and
+    SQPOLL wakes, shutdown.
 
 ## Coding and Documentation Standards
 
